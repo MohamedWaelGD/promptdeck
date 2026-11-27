@@ -10,7 +10,7 @@ export type ItemId = 'fiveHour' | 'week' | 'context'
 
 export type Marks = { yellow: number; red: number }
 
-// Saved in `$.store` under `settings`, so it holds across sessions.
+// Saved in `$.store` under `usage`, so it holds across sessions.
 export type BandSettings = {
   marks: Record<ItemId, Marks>
   show: Record<ItemId | 'rings' | 'timeLeft' | 'resetDate', boolean>
@@ -18,7 +18,12 @@ export type BandSettings = {
 
 declare module 'claude-code' {
   interface PluginState {
-    // `tick` is the time of the last minute beat, so the countdown redraws.
-    'usage-band': { figures: Figures | null; tick: number; isOpen: boolean; saved: BandSettings | null }
+    promptdeck: {
+      figures: Figures | null
+      /** The time of the last minute beat, so the countdown redraws. */
+      tick: number
+      /** Counts saved changes, so the row and drawer redraw after one. */
+      revision: number
+    }
   }
 }

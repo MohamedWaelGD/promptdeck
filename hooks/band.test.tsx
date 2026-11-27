@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 const BAND = {
-  plugin: 'usage-band',
+  plugin: 'promptdeck',
   component: 'AbovePrompt',
   props: {
     hasSurvey: false,
@@ -81,6 +81,7 @@ test('the countdown moves with the minute beat', async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
   mock.store(on)
   on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('session.usage', () => ({
     value: {
       startedAt: NOW,
@@ -97,44 +98,3 @@ test('the countdown moves with the minute beat', async ($, on) => {
   expect(await ui.find({ type: 'Text', text: /in 2h 10m/ })).toBeDefined()
   await ui.unmount()
 })
-
-for (const surface of ['terminal', 'desktop'] as const) {
-  test(`the gear changes thresholds and what shows, on ${surface}`, async ($, on) => {
-    mock.clock(on, { now: NOW })
-    mock.store(on)
-    on('session.measure', (_, e) => ({ changed: e.changed }))
-    await $.session.measure({
-      context: { window: 200000, percent: 20 },
-      rateLimits: [
-        { kind: 'five_hour', percentUsed: 57, resetsAt: '2026-11-26T12:00:00Z' },
-        { kind: 'seven_day', percentUsed: 10, resetsAt: '2026-11-29T12:00:00Z' },
-      ],
-      changed: ['context', 'rateLimits'],
-    })
-
-    const ui = await $.ui.mount({ ...BAND, surface })
-    const color = async () => (await ui.find({ type: 'Text', text: /^57%$/ }))?.props.color
-    expect(await color()).toBe(BLUE)
-    expect(await ui.find({ key: 'defaults' })).toBeUndefined()
-
-    await ui.press({ key: 'gear' })
-    await ui.press({ key: 'fiveHour-yellow-down' })
-    expect(await color()).toBe(YELLOW)
-
-    // Red stops one step above yellow.
-    for (let i = 0; i < 10; i += 1) await ui.press({ key: 'fiveHour-red-down' })
-    expect(await ui.find({ type: 'Text', text: /^60%$/ })).toBeDefined()
-
-    await ui.press({ key: 'show-week' })
-    await ui.press({ key: 'show-timeLeft' })
-    await ui.press({ key: 'done' })
-    expect(await ui.find({ type: 'Text', text: /^Week$/ })).toBeUndefined()
-    expect(await ui.find({ type: 'Text', text: /^resets Thu, Nov 26, 2:00 PM$/ })).toBeDefined()
-
-    await ui.press({ key: 'gear' })
-    await ui.press({ key: 'defaults' })
-    expect(await color()).toBe(BLUE)
-    expect(await ui.find({ type: 'Text', text: /^Week$/ })).toBeDefined()
-    await ui.unmount()
-  })
-}

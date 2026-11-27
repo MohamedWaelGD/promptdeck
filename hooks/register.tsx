@@ -1,169 +1,158 @@
 import { atom, read, update } from 'claude-code'
-import type { Register, SessionContextUsage, SessionRateLimit } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 
-import type { Figures, ItemId, Limit, Marks, BandSettings } from '../types'
+import type { BandSettings } from '../types'
+import { drawBand } from './band'
+import { drawDrawer } from './drawer'
+import { fileFor, isAudio, readSettings, runCommand, soundForStop, withFile } from './sound'
+import type { Settings, Sound } from './sound'
+import { STEP, USAGE_DEFAULTS, settingsFrom, stepped, toFigures } from './usage'
 
-const TIME_ZONE = 'Africa/Cairo'
-const BLUE = '#3b82f6'
-const YELLOW = '#eab308'
-const RED = '#ef4444'
+const PANE = 'promptdeck'
+const figures = atom({ plugin: 'promptdeck', key: 'figures' } as const, null)
+const tick = atom({ plugin: 'promptdeck', key: 'tick' } as const, 0)
+const revision = atom({ plugin: 'promptdeck', key: 'revision' } as const, 0)
 
-const figures = atom({ plugin: 'usage-band', key: 'figures' } as const, null)
-const tick = atom({ plugin: 'usage-band', key: 'tick' } as const, 0)
-const isOpen = atom({ plugin: 'usage-band', key: 'isOpen' } as const, false)
-// The settings as last saved here, so a save redraws the band; null until one.
-const edited = atom({ plugin: 'usage-band', key: 'saved' } as const, null)
+// The file and volume arrive in the environment, so a path is never read as
+// script. Single quotes only: nothing for the command line to re-quote.
+const PLAYER = [
+  'Add-Type -AssemblyName PresentationCore',
+  '$p = New-Object System.Windows.Media.MediaPlayer',
+  '$p.Open([uri]$env:DECK_FILE)',
+  '$n = 0',
+  'while (-not $p.NaturalDuration.HasTimeSpan -and $n -lt 100) { Start-Sleep -Milliseconds 20; $n++ }',
+  `if (-not $p.NaturalDuration.HasTimeSpan) { [Console]::Error.WriteLine('cannot open ' + $env:DECK_FILE); exit 1 }`,
+  '$p.Volume = [double]$env:DECK_VOLUME / 100',
+  '$p.Play()',
+  '$ms = $p.NaturalDuration.TimeSpan.TotalMilliseconds + 200',
+  'Start-Sleep -Milliseconds ([int][Math]::Min($ms, 10000))',
+  '$p.Close()',
+].join('; ')
 
-function toFigures(context: SessionContextUsage, rateLimits: readonly SessionRateLimit[]): Figures {
-  const limit = (kind: string): Limit | null => {
-    const found = rateLimits.find(one => one.kind === kind)
+// The Windows file window. Writes the chosen path, or nothing when closed.
+const PICKER = [
+  'Add-Type -AssemblyName System.Windows.Forms',
+  '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
+  '$d = New-Object System.Windows.Forms.OpenFileDialog',
+  `$d.Title = 'Choose the sound for ' + $env:DECK_SOUND`,
+  `$d.Filter = 'Audio (*.wav;*.mp3)|*.wav;*.mp3'`,
+  '$o = New-Object System.Windows.Forms.Form',
+  '$o.TopMost = $true',
+  'if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Write($d.FileName) }',
+  '$o.Dispose()',
+].join('; ')
 
-    return found ? { percent: found.percentUsed, resetsAt: found.resetsAt ?? null } : null
+const QUIET_MS = 2000
+
+/** Resolves to why the sound could not play, or undefined when it did. */
+async function playFile(
+  $: EngineInterface,
+  settings: Settings,
+  sound: Sound,
+): Promise<string | undefined> {
+  try {
+    const ran = await $.process.run(
+      ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', PLAYER],
+      {
+        env: {
+          DECK_FILE: fileFor(settings, sound),
+          DECK_VOLUME: String(settings.volume),
+        },
+        timeoutMs: 20_000,
+      },
+    )
+
+    return ran.exitCode === 0 ? undefined : ran.stderr.trim() || 'it failed'
+  } catch (error) {
+    return String(error)
   }
-
-  return {
-    fiveHour: limit('five_hour'),
-    week: limit('seven_day'),
-    context: context.percent ?? null,
-  }
 }
 
-const STEP = 5
-const IDS = ['fiveHour', 'week', 'context'] as const
-const NAMES = { fiveHour: '5-hour', week: 'Weekly', context: 'Context' } as const
-const EXTRAS = { rings: 'Circles', timeLeft: 'Time left', resetDate: 'Reset date' } as const
+const loadSound = async ($: EngineInterface) => readSettings(await $.store.get('sound'))
+const loadUsage = async ($: EngineInterface) => settingsFrom(await $.store.get('usage'))
 
-const DEFAULTS: BandSettings = {
-  // The percentages where each bar turns yellow and red: both the color and
-  // the marker lines read these.
-  marks: {
-    fiveHour: { yellow: 60, red: 85 },
-    week: { yellow: 75, red: 90 },
-    context: { yellow: 40, red: 60 },
-  },
-  show: { fiveHour: true, week: true, context: true, rings: true, timeLeft: true, resetDate: true },
+async function save($: EngineInterface, key: 'sound' | 'usage', value: Settings | BandSettings): Promise<void> {
+  await $.store.set(key, value)
+  await update($, revision, count => count + 1)
 }
 
-// What was saved, over the defaults, so a value an earlier version never wrote
-// still has one.
-function settingsFrom(saved: unknown): BandSettings {
-  const kept = (saved ?? {}) as Partial<BandSettings>
-
-  return {
-    marks: { ...DEFAULTS.marks, ...kept.marks },
-    show: { ...DEFAULTS.show, ...kept.show },
-  }
+/** Applies a press to what is stored now, not to what was drawn. */
+async function changeSound($: EngineInterface, edit: (settings: Settings) => Settings): Promise<void> {
+  await save($, 'sound', edit(await loadSound($)))
 }
 
-// One step of a threshold, keeping yellow below red and both within 0 to 100.
-function stepped(marks: Marks, which: keyof Marks, by: number): Marks {
-  const low = which === 'yellow' ? STEP : marks.yellow + STEP
-  const high = which === 'yellow' ? marks.red - STEP : 100
-
-  return { ...marks, [which]: Math.max(low, Math.min(high, marks[which] + by)) }
+async function changeUsage($: EngineInterface, edit: (settings: BandSettings) => BandSettings): Promise<void> {
+  await save($, 'usage', edit(await loadUsage($)))
 }
 
-function colorAt(percent: number, marks: Marks): string {
-  if (percent >= marks.red) return RED
-  if (percent >= marks.yellow) return YELLOW
-
-  return BLUE
+async function testSound($: EngineInterface, sound: Sound): Promise<void> {
+  const why = await playFile($, await loadSound($), sound)
+  if (why !== undefined) $.ui.toast(`Could not play: ${why}`)
 }
 
-// Context stays yellow at exactly its red mark and turns red above it.
-function contextColor(percent: number, marks: Marks): string {
-  return percent === marks.red ? YELLOW : colorAt(percent, marks)
+async function toggleDrawer($: EngineInterface): Promise<void> {
+  const isUp = (await $.ui.panes()).some(pane => pane.id === PANE)
+  if (isUp) await $.ui.close({ id: PANE })
+  else await $.ui.open({ id: PANE, title: 'Promptdeck', focus: true })
 }
 
-function timeLeft(ms: number): string {
-  if (ms <= 0) return 'now'
+/** Opens the file window and keeps what was picked for `sound`. */
+async function chooseFile($: EngineInterface, sound: Sound): Promise<void> {
+  try {
+    const ran = await $.process.run(
+      ['powershell.exe', '-NoProfile', '-STA', '-Command', PICKER],
+      { env: { DECK_SOUND: sound }, timeoutMs: 600_000 },
+    )
+    if (ran.exitCode !== 0) {
+      $.ui.toast(`Could not open the file window: ${ran.stderr.trim()}`)
 
-  const minutes = Math.ceil(ms / 60_000)
-  const days = Math.floor(minutes / 1440)
-  const hours = Math.floor((minutes % 1440) / 60)
-
-  if (days > 0) return `in ${days}d ${hours}h`
-  if (hours > 0) return `in ${hours}h ${minutes % 60}m`
-
-  return `in ${minutes}m`
-}
-
-function resetText(resetsAt: string | null, now: number, show: BandSettings['show']): string {
-  if (resetsAt === null || !(show.timeLeft || show.resetDate)) return ''
-
-  const date = new Date(resetsAt)
-  const when = new Intl.DateTimeFormat('en-US', {
-    timeZone: TIME_ZONE,
-    weekday: 'short',
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  }).format(date)
-
-  const parts = [show.timeLeft ? timeLeft(date.getTime() - now) : '', show.resetDate ? when : '']
-
-  return `resets ${parts.filter(Boolean).join(' · ')}`
-}
-
-const figure = (percent: number | null) => (percent === null ? '—' : `${Math.round(percent)}%`)
-
-// An outline ring whose arc covers the percentage, from twelve o'clock.
-function ring(percent: number | null, color: string | undefined): string {
-  const around = 2 * Math.PI * 6
-  const filled = (Math.max(0, Math.min(100, percent ?? 0)) / 100) * around
-  const circle = '<circle cx="8" cy="8" r="6" fill="none" stroke-width="2.5"'
-  const arc =
-    filled === 0
-      ? ''
-      : `${circle} stroke="${color}" stroke-dasharray="${filled.toFixed(2)} ${around.toFixed(2)}" transform="rotate(-90 8 8)"/>`
-
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">${circle} stroke="#888888" stroke-opacity="0.4"/>${arc}</svg>`
-}
-
-const clamp = (percent: number | null) => Math.max(0, Math.min(100, percent ?? 0))
-
-// A bar with a taller line where it turns yellow and where it turns red.
-function bar(percent: number | null, color: string | undefined, marks: Marks): string {
-  const fill = percent === null ? '' : `<rect y="3" width="${clamp(percent) * 2}" height="6" fill="${color}"/>`
-  const line = (at: number, paint: string) => `<rect x="${at * 2 - 1}" width="2" height="12" fill="${paint}"/>`
-
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="12" viewBox="0 0 200 12"><rect y="3" width="200" height="6" fill="#888888" fill-opacity="0.3"/>${fill}${line(marks.yellow, YELLOW)}${line(marks.red, RED)}</svg>`
-}
-
-// The same bar in characters, as runs of one color each.
-function cells(percent: number | null, color: string | undefined, marks: Marks, width: number) {
-  const at = (p: number) => Math.min(width - 1, Math.round((p / 100) * width))
-  const filled = Math.round((clamp(percent) / 100) * width)
-  const runs: { text: string; color: string | undefined }[] = []
-
-  for (let i = 0; i < width; i += 1) {
-    const mark = i === at(marks.red) ? RED : i === at(marks.yellow) ? YELLOW : null
-    const text = mark ? '│' : i < filled ? '█' : '░'
-    const paint = mark ?? (i < filled ? color : 'inactive')
-    const last = runs[runs.length - 1]
-
-    // A marker stays its own run, apart from fill of the same color.
-    if (!mark && last && last.color === paint && last.text.at(-1) !== '│') {
-      last.text += text
-    } else {
-      runs.push({ text, color: paint })
+      return
     }
-  }
+    const file = ran.stdout.trim()
+    if (file === '') return
+    if (!isAudio(file)) {
+      $.ui.toast('Choose a .wav or .mp3 file.')
 
-  return runs
+      return
+    }
+    await changeSound($, settings => withFile(settings, sound, file))
+  } catch (error) {
+    $.ui.toast(`Could not choose a file: ${String(error)}`)
+  }
 }
 
-// The terminal draws no SVG: the nearest circle by quarters.
-function glyph(percent: number | null): string {
-  const quarter = Math.round(Math.max(0, Math.min(100, percent ?? 0)) / 25)
+let lastInputAt: number | undefined
 
-  return ['○', '◔', '◑', '◕', '●'][quarter] ?? '○'
+// Never rejects, and no hook waits for the sound itself to end.
+async function chime($: EngineInterface, sound: Sound): Promise<void> {
+  try {
+    const settings = await loadSound($)
+    if (!settings.isOn || !settings.sounds[sound].isOn) return
+
+    if (sound === 'input') {
+      // A question box raises its tool call and a permission request.
+      const now = await $.clock.now()
+      if (lastInputAt !== undefined && now - lastInputAt < QUIET_MS) return
+      lastInputAt = now
+    }
+
+    void playFile($, settings, sound)
+  } catch (error) {
+    $.ui.log(`could not play ${sound}: ${String(error)}`)
+  }
 }
 
 export const register: Register = on => {
+  lastInputAt = undefined
+
   on('session.start', async ($, e, next) => {
     const result = await next(e)
+    await $.command.register({
+      name: 'deck',
+      description: 'Sound notifications: switch, change or test them',
+      argumentHint: '[on|off|set|reset|volume|test]',
+      immediate: true,
+    })
     const usage = await $.session.usage()
     await update($, figures, () => toFigures(usage.context, usage.rateLimits))
     $.clock.every(60_000, async () => {
@@ -180,171 +169,112 @@ export const register: Register = on => {
     return next(e)
   })
 
-  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    const usage = await read($, figures)
+  on('command.run', { command: 'deck' }, async ($, e) => {
+    const settings = await loadSound($)
+    const outcome = runCommand(e.args, settings)
 
-    if (e.props.hasSurvey || usage === null) {
-      return next(e)
+    if (outcome.test !== undefined) {
+      const why = await playFile($, settings, outcome.test)
+
+      return { text: why === undefined ? outcome.text : `Could not play: ${why}` }
     }
+    if (outcome.check !== undefined && !(await $.fs.exists(outcome.check))) {
+      return { text: `No file at ${outcome.check}` }
+    }
+    if (outcome.settings !== undefined) await save($, 'sound', outcome.settings)
 
+    return { text: outcome.text }
+  })
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.props.hasSurvey) return next(e)
+
+    await read($, revision)
     // Read so that each minute beat redraws the countdown.
     await read($, tick)
-    const now = await $.clock.now()
-    const { Box, Text, Button } = $.ui.resolve(e)
-    // This session's last save, else what an earlier session stored.
-    const settings = (await read($, edited)) ?? settingsFrom(await $.store.get('settings'))
-    const open = await read($, isOpen)
-    const { marks, show } = settings
 
-    const save = async (change: (old: BandSettings) => BandSettings) => {
-      const saved = change(settingsFrom(await $.store.get('settings')))
-      await $.store.set('settings', saved)
-      await update($, edited, () => saved)
-    }
-
-    // Label, percentage and reset text take about 70 cells beside the bar.
-    const width = Math.max(20, Math.min(40, e.props.bodyColumns - 70))
-
-    const limit = (id: ItemId, short: string, of: Limit | null) => ({
-      id,
-      label: NAMES[id],
-      short,
-      percent: of?.percent ?? null,
-      marks: marks[id],
-      color: of ? colorAt(of.percent, marks[id]) : undefined,
-      note: of ? resetText(of.resetsAt, now, show) : 'no reading yet',
-    })
-
-    const items = [
-      limit('fiveHour', '5h', usage.fiveHour),
-      limit('week', 'Week', usage.week),
+    return drawBand(
+      e.surface,
+      $.ui.resolve(e),
       {
-        id: 'context' as const,
-        label: NAMES.context,
-        short: 'Context',
-        percent: usage.context,
-        marks: marks.context,
-        color: usage.context === null ? undefined : contextColor(usage.context, marks.context),
-        note: usage.context === null ? 'no reading yet' : '',
+        usage: await read($, figures),
+        settings: await loadUsage($),
+        now: await $.clock.now(),
+        columns: e.props.bodyColumns,
+        isSoundOn: (await loadSound($)).isOn,
+        below: await next(e),
       },
-    ].filter(item => show[item.id])
+      {
+        toggleSound: () => changeSound($, s => ({ ...s, isOn: !s.isOn })),
+        toggleDrawer: () => toggleDrawer($),
+      },
+    )
+  })
 
-    const circle = (item: (typeof items)[number]) => {
-      if (e.surface === 'terminal') {
-        return <Text color={item.color}>{glyph(item.percent)}</Text>
-      }
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    await read($, revision)
 
-      const { Svg } = $.ui.resolve(e)
-      const alt = `${item.label} ${figure(item.percent)}`
+    return drawDrawer($.ui.resolve(e), await loadUsage($), await loadSound($), {
+      show: key => changeUsage($, s => ({ ...s, show: { ...s.show, [key]: !s.show[key] } })),
+      mark: (id, which, direction) =>
+        changeUsage($, s => ({
+          ...s,
+          marks: { ...s.marks, [id]: stepped(s.marks[id], which, direction * STEP) },
+        })),
+      toggleAll: () => changeSound($, s => ({ ...s, isOn: !s.isOn })),
+      toggle: sound =>
+        changeSound($, s => ({
+          ...s,
+          sounds: { ...s.sounds, [sound]: { ...s.sounds[sound], isOn: !s.sounds[sound].isOn } },
+        })),
+      test: sound => testSound($, sound),
+      choose: sound => chooseFile($, sound),
+      resetSound: sound => changeSound($, s => withFile(s, sound, undefined)),
+      volume: step => changeSound($, s => ({ ...s, volume: Math.min(100, Math.max(0, s.volume + step)) })),
+      resetAll: async () => {
+        await save($, 'usage', USAGE_DEFAULTS)
+        await save($, 'sound', readSettings(undefined))
+      },
+    })
+  })
 
-      return <Svg source={ring(item.percent, item.color)} alt={alt} width={14} height={14} />
+  on('classic.Stop', async ($, e, next) => {
+    const sound = soundForStop(e.last_assistant_message, e.background_tasks)
+    if (sound !== undefined) await chime($, sound)
+
+    return next(e)
+  })
+
+  on('agent.report', async ($, e, next) => {
+    if (e.status !== 'stopped') {
+      await chime($, e.status === 'failed' ? 'failed' : 'subagent')
     }
 
-    const meter = (item: (typeof items)[number]) => {
-      if (e.surface === 'terminal') {
-        return (
-          <Box flexDirection="row">
-            {cells(item.percent, item.color, item.marks, width).map(run => (
-              <Text color={run.color}>{run.text}</Text>
-            ))}
-          </Box>
-        )
-      }
+    return next(e)
+  })
 
-      const { Svg } = $.ui.resolve(e)
-      const { yellow, red } = item.marks
-      const alt = `${item.label} ${figure(item.percent)}, yellow at ${yellow}%, red at ${red}%`
+  on('turn.complete', async ($, e, next) => {
+    const isFailure = e.reason === 'error' || e.reason === 'refusal'
+    if (e.agentId === undefined && isFailure) await chime($, 'failed')
 
-      return <Svg source={bar(item.percent, item.color, item.marks)} alt={alt} width={200} height={12} />
-    }
+    return next(e)
+  })
 
-    const flag = (key: keyof BandSettings['show'], label: string) => (
-      <Button
-        key={`show-${key}`}
-        label={`${show[key] ? '☑' : '☐'} ${label}`}
-        onPress={() => save(old => ({ ...old, show: { ...old.show, [key]: !old.show[key] } }))}
-      />
-    )
+  on('classic.PermissionRequest', async ($, e, next) => {
+    await chime($, 'input')
 
-    const stepper = (id: ItemId, which: keyof Marks) => {
-      const move = (by: number) =>
-        save(old => ({ ...old, marks: { ...old.marks, [id]: stepped(old.marks[id], which, by) } }))
+    return next(e)
+  })
 
-      return (
-        <Box flexDirection="row" gap={1} alignItems="center">
-          <Text color={which === 'yellow' ? YELLOW : RED}>{which === 'yellow' ? 'Yellow' : 'Red'}</Text>
-          <Button key={`${id}-${which}-down`} label="−" onPress={() => move(-STEP)} />
-          <Box width={4}>
-            <Text>{`${marks[id][which]}%`}</Text>
-          </Box>
-          <Button key={`${id}-${which}-up`} label="+" onPress={() => move(STEP)} />
-        </Box>
-      )
-    }
+  on('tool.call', { tool: 'AskUserQuestion' }, async ($, e, next) => {
+    await chime($, 'input')
 
-    // Buttons stand taller than a line of text off the terminal, so the settings
-    // rows there need a blank row between them or they overlap.
-    const spacing = e.surface === 'terminal' ? 0 : 1
-    const panel = (
-      <Box flexDirection="column" gap={spacing} marginBottom={spacing}>
-        {IDS.map(id => (
-          <Box flexDirection="row" gap={3} alignItems="center">
-            <Box width={12}>{flag(id, NAMES[id])}</Box>
-            {stepper(id, 'yellow')}
-            {stepper(id, 'red')}
-          </Box>
-        ))}
-        <Box flexDirection="row" gap={2}>
-          <Text dimColor>Show</Text>
-          {flag('rings', EXTRAS.rings)}
-          {flag('timeLeft', EXTRAS.timeLeft)}
-          {flag('resetDate', EXTRAS.resetDate)}
-        </Box>
-        <Box flexDirection="row" gap={2}>
-          <Button key="defaults" label="Reset to defaults" onPress={() => save(() => DEFAULTS)} />
-          <Button key="done" label="Done" onPress={() => update($, isOpen, () => false)} />
-        </Box>
-      </Box>
-    )
+    return next(e)
+  })
 
-    const bars = (
-      <Box display="none" hover={{ display: 'flex' }} flexDirection="column">
-        {items.map(item => (
-          <Box flexDirection="row" gap={2} alignItems="center">
-            <Box width={8}>
-              <Text>{item.label}</Text>
-            </Box>
-            {meter(item)}
-            <Box width={4}>
-              <Text color={item.color}>{figure(item.percent)}</Text>
-            </Box>
-            <Text dimColor wrap="truncate-end">
-              {item.note}
-            </Text>
-          </Box>
-        ))}
-      </Box>
-    )
+  on('tool.call', { tool: 'ExitPlanMode' }, async ($, e, next) => {
+    await chime($, 'input')
 
-    // One line at rest; the pointer over it reveals the bars above, so the
-    // line itself stays under the pointer as the band grows upward. The
-    // settings take the bars' place while they are open.
-    return (
-      <Box key="usage" flexDirection="column" width="100%">
-        {open ? panel : bars}
-        <Box flexDirection="row" alignItems="center" width="100%">
-          <Box flexDirection="row" gap={3} flexGrow={1} alignItems="center">
-            {items.map(item => (
-              <Box flexDirection="row" gap={1} alignItems="center">
-                {show.rings ? circle(item) : null}
-                <Text dimColor>{item.short}</Text>
-                <Text color={item.color}>{figure(item.percent)}</Text>
-              </Box>
-            ))}
-          </Box>
-          <Button key="gear" label="⚙" onPress={() => update($, isOpen, was => !was)} />
-        </Box>
-      </Box>
-    )
+    return next(e)
   })
 }

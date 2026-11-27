@@ -1,6 +1,6 @@
 {
-  "name": "usage-band",
-  "version": "0.1.0",
-  "description": "A band above the prompt with 5-hour usage, weekly usage and context window bars",
+  "name": "promptdeck",
+  "version": "0.2.0",
+  "description": "A line above the prompt with usage figures and sound notifications (sounds are Windows only)",
   "types": "./types/index.d.ts"
 }

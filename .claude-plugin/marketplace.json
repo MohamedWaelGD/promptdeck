@@ -1,5 +1,12 @@
 {
-  "name": "usage-band",
-  "owner": { "name": "MohamedWaelGD" },
-  "plugins": [{ "name": "usage-band", "source": "./" }]
+  "name": "promptdeck",
+  "owner": {
+    "name": "MohamedWaelGD"
+  },
+  "plugins": [
+    {
+      "name": "promptdeck",
+      "source": "./"
+    }
+  ]
 }
